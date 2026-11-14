@@ -75,8 +75,6 @@ var messages = {
 	"status-saving": "Saving draft page ...",
 	"editsummary-main": "Submitting using [[WP:AFCSW|AfC-submit-wizard]]",
 	"status-redirecting": "Submission succeeded. Redirecting you to the draft page ...",
-	"captcha-label": "Please enter the letters appearing in the box below",
-	"captcha-placeholder": "Enter the letters here",
 	"captcha-helptip": "CAPTCHA security check. Click \"Submit\" again when done.",
 	"error-saving-main": "An error occurred ($1). Please try again or refer to the help desk.",
 	"status-saving-talk": "Saving draft talk page ...",
@@ -296,6 +294,8 @@ function constructUI() {
 		return '';
 	};
 	$(window).on('beforeunload', afc.beforeUnload);
+
+	afc.captchaReady = prepareCaptcha();
 }
 
 function onDraftInputChange() {
@@ -605,9 +605,11 @@ function handleSubmit() {
 			mw.track('stats.mediawiki_gadget_AFCSW_total', 1, { action: 'submit_succeeded' });
 
 			$(window).off('beforeunload', afc.beforeUnload);
-			setTimeout(function () {
-				location.href = mw.util.getUrl(draft);
-			}, config.redirectionDelay);
+			saveTalkPage(draft).always(function () {
+				setTimeout(function () {
+					location.href = mw.util.getUrl(draft);
+				}, config.redirectionDelay);
+			});
 		}, function (code, err) {
 			if (code === 'captcha') {
 				ui.fieldset.removeItems([ui.mainStatusLayout, ui.talkStatusLayout]);
@@ -620,30 +622,6 @@ function handleSubmit() {
 			}
 			ui.submitButton.setDisabled(false);
 		});
-
-		var talktext = prepareTalkText(afc.talktext);
-		if (!afc.talktext && !talktext) {
-			// No content earlier, no content now. Stop here to avoid
-			// creating the talk page as empty.
-			return;
-		}
-
-		setTalkStatus('notice', msg('status-saving-talk'));
-		afc.api.postWithEditToken({
-			"action": "edit",
-			"title": new mw.Title(draft).getTalkPage().toText(),
-			"text": talktext,
-			"summary": msg('editsummary-talk')
-		}).then(function (data) {
-			if (data.edit && data.edit.result === 'Success') {
-				setTalkStatus('success', msg('status-talk-success'));
-			} else {
-				return $.Deferred().reject('unexpected result');
-			}
-		}).catch(function (code, err) {
-			setTalkStatus('error', msg('error-saving-talk', makeErrorMessage(code, err)));
-		});
-
 
 	}).catch(function (code, err) {
 		setMainStatus('error', msg('error-main', makeErrorMessage(code, err)));
@@ -663,38 +641,167 @@ function saveDraftPage(title, text) {
 		"text": text,
 		"summary": msg('editsummary-main')
 	};
-	if (ui.captchaLayout && ui.captchaLayout.isElementAttached()) {
-		editParams.captchaid = afc.captchaid;
-		editParams.captchaword = ui.captchaInput.getValue();
-		ui.fieldset.removeItems([ui.captchaLayout]);
-	}
-	return afc.api.postWithEditToken(editParams).then(function (data) {
+	return postWithCaptcha(editParams).then(function (data) {
 		if (!data.edit || data.edit.result !== 'Success') {
 			if (data.edit && data.edit.captcha) {
-				// Handle captcha for non-confirmed users
-
-				var url = data.edit.captcha.url;
-				afc.captchaid = data.edit.captcha.id; // abuse of global?
-				ui.fieldset.addItems([
-					ui.captchaLayout = new OO.ui.FieldLayout(ui.captchaInput = new OO.ui.TextInputWidget({
-						placeholder: msg('captcha-placeholder'),
-						required: true
-					}), {
-						warnings: [ new OO.ui.HtmlSnippet('<img src=' + url + '>') ],
-						label: msg('captcha-label'),
-						align: 'top',
-						help: msg('captcha-helptip'),
-						helpInline: true,
-					}),
-				], /* position */ 6); // just after submit button
-				// TODO: submit when enter key is pressed in captcha field
-
-				return $.Deferred().reject('captcha');
-
+				return showCaptcha(data.edit.captcha).then(function (resubmit) {
+					if (resubmit) {
+						// The server asked for a stricter challenge than the one already
+						// shown. The widget recommends this only once per page load.
+						return saveDraftPage(title, text);
+					}
+					return $.Deferred().reject('captcha');
+				});
 			} else {
 				return $.Deferred().reject('unexpected-result');
 			}
 		}
+	});
+}
+
+function saveTalkPage(draft) {
+	var talktext = prepareTalkText(afc.talktext);
+	if (!afc.talktext && !talktext) {
+		// No content earlier, no content now. Stop here to avoid
+		// creating the talk page as empty.
+		return $.Deferred().resolve().promise();
+	}
+
+	setTalkStatus('notice', msg('status-saving-talk'));
+	return postWithCaptcha({
+		"action": "edit",
+		"title": new mw.Title(draft).getTalkPage().toText(),
+		"text": talktext,
+		"summary": msg('editsummary-talk')
+	}).then(function (data) {
+		if (data.edit && data.edit.result === 'Success') {
+			setTalkStatus('success', msg('status-talk-success'));
+		} else {
+			return $.Deferred().reject('unexpected result');
+		}
+	}).catch(function (code, err) {
+		setTalkStatus('error', msg('error-saving-talk', makeErrorMessage(code, err)));
+	});
+}
+
+/**
+ * If every edit by this user needs hCaptcha, show the widget when the form loads, so
+ * that one click on "Submit" is enough. Other CAPTCHA types, and CAPTCHAs that depend
+ * on the content of the edit, are shown by showCaptcha() after the save fails.
+ * @returns {jQuery.Promise} always resolved, when afc.captchaWidget is ready or not needed
+ */
+function prepareCaptcha() {
+	return mw.loader.using('ext.confirmEdit.CaptchaWidget').then(function () {
+		if (mw.libs.confirmEdit.CaptchaWidget.static.captchaNeededForEdit() !== 'hcaptcha') {
+			return;
+		}
+		return createCaptchaWidget({ type: 'hcaptcha' }).then(function (widget) {
+			return $.when(widget.renderCaptcha()).then(function () {
+				afc.captchaWidget = widget;
+			});
+		});
+	}).then(null, function (error) {
+		// Not fatal: the save will fail with a CAPTCHA error, and showCaptcha() tries again
+		console.error(error);
+		removeCaptchaLayout();
+		return $.Deferred().resolve();
+	});
+}
+
+/**
+ * Add an empty CAPTCHA field just before the submit button, and make a widget for it.
+ * @param {Object} [widgetConfig] - more config for mw.libs.confirmEdit.CaptchaWidget
+ * @param {string} [help] - help text for the field
+ * @returns {jQuery.Promise<mw.libs.confirmEdit.CaptchaWidget>} widget, not rendered yet
+ */
+function createCaptchaWidget(widgetConfig, help) {
+	return mw.loader.using('ext.confirmEdit.CaptchaWidget').then(function () {
+		var $container = $('<div>');
+		ui.fieldset.addItems([
+			ui.captchaLayout = new OO.ui.FieldLayout(new OO.ui.Widget({ content: [ $container ] }), {
+				align: 'top',
+				help: help,
+				helpInline: true,
+			}),
+		], ui.fieldset.getItems().indexOf(ui.submitLayout));
+		return new mw.libs.confirmEdit.CaptchaWidget($.extend({
+			container: $container[0],
+			interfaceName: 'afc-submit-wizard'
+		}, widgetConfig));
+	});
+}
+
+function removeCaptchaLayout() {
+	if (ui.captchaLayout) {
+		ui.fieldset.removeItems([ui.captchaLayout]);
+		ui.captchaLayout = null;
+	}
+}
+
+/**
+ * Get a new token ready for the next request: an hCaptcha token is valid for one
+ * request only.
+ * @param {mw.libs.confirmEdit.CaptchaWidget} widget
+ * @returns {jQuery.Promise} always resolved
+ */
+function resetCaptcha(widget) {
+	return $.when(widget.updateForFailure()).then(null, function (error) {
+		console.error(error);
+		return $.Deferred().resolve();
+	});
+}
+
+function postWithCaptcha(editParams) {
+	return $.when(afc.captchaReady).then(function () {
+		var widget = afc.captchaWidget;
+		if (!widget) {
+			return afc.api.postWithEditToken(editParams);
+		}
+		return $.when(widget.getCaptchaDataForSubmission()).then(function (captchaData) {
+			return afc.api.postWithEditToken($.extend({}, editParams, captchaData));
+		}, function (error) {
+			// For example hCaptcha did not load, or the user closed the challenge
+			return $.Deferred().reject('captcha-failed', {
+				error: { info: error && error.message || String(error) }
+			});
+		}).then(function (data) {
+			if (data.edit && data.edit.captcha) {
+				// showCaptcha() updates the widget with the data from this response
+				return data;
+			}
+			return resetCaptcha(widget).then(function () {
+				return data;
+			});
+		}, function (code, err) {
+			return resetCaptcha(widget).then(function () {
+				return $.Deferred().reject(code, err);
+			});
+		});
+	});
+}
+
+/**
+ * Show the CAPTCHA that a failed save asked for.
+ * @param {Object} captchaData - the `captcha` object of the API response
+ * @returns {jQuery.Promise<boolean>} whether to save again straight away. If false,
+ *  the user has to look at the CAPTCHA and click "Submit" again.
+ */
+function showCaptcha(captchaData) {
+	var shown = afc.captchaWidget ?
+		$.when(afc.captchaWidget.updateForFailure(captchaData)) :
+		createCaptchaWidget({}, msg('captcha-helptip')).then(function (widget) {
+			return $.when(widget.updateForFailure(captchaData)).then(function () {
+				return widget.renderCaptcha();
+			}).then(function () {
+				afc.captchaWidget = widget;
+				return false;
+			});
+		});
+	return shown.then(null, function (error) {
+		console.error(error);
+		afc.captchaWidget = null;
+		removeCaptchaLayout();
+		return $.Deferred().reject('captcha-render-failed');
 	});
 }
 
