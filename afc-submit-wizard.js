@@ -598,6 +598,11 @@ function handleSubmit() {
 		}
 
 		var text = prepareDraftText(apiPage);
+		var talktext = prepareTalkText(afc.talktext);
+		if (!afc.talktext && !talktext) {
+			// No talk page content to save; an empty string may still clear existing content.
+			talktext = null;
+		}
 
 		setMainStatus('notice', msg('status-saving'));
 		saveDraftPage(draft, text).then(function () {
@@ -605,7 +610,7 @@ function handleSubmit() {
 			mw.track('stats.mediawiki_gadget_AFCSW_total', 1, { action: 'submit_succeeded' });
 
 			$(window).off('beforeunload', afc.beforeUnload);
-			saveTalkPage(draft).always(function () {
+			saveTalkPage(draft, talktext).always(function () {
 				setTimeout(function () {
 					location.href = mw.util.getUrl(draft);
 				}, config.redirectionDelay);
@@ -659,9 +664,8 @@ function saveDraftPage(title, text) {
 	});
 }
 
-function saveTalkPage(draft) {
-	var talktext = prepareTalkText(afc.talktext);
-	if (!afc.talktext && !talktext) {
+function saveTalkPage(draft, talktext) {
+	if (talktext === null) {
 		// No content earlier, no content now. Stop here to avoid
 		// creating the talk page as empty.
 		return $.Deferred().resolve().promise();
