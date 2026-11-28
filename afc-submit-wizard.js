@@ -874,9 +874,9 @@ function prepareDraftText(page) {
 		header += '{{AfC comment|1=';
 		header += 'In preparing this draft, I disclose that AI assistance was used as follows: ';
 		if (aiDisclosure.length > 1500) {
-			header += '{{Hidden begin}}<nowiki>' + aiDisclosure + '</nowiki>{{hidden end}}';			
+			header += '{{Hidden begin}}<nowiki>' + aiDisclosure + '</' + 'nowiki>{{hidden end}}';
 		} else {
-			header += '<nowiki>' + aiDisclosure + '</nowiki>';			
+			header += '<nowiki>' + aiDisclosure + '</' + 'nowiki>';
 		}
 		header += ' <!--Comment automatically added by the Submission Wizard--> ';
 		header +=  '~~' + '~~}}\n';
